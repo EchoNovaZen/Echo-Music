@@ -400,6 +400,18 @@ Ambient Mode keeps the existing album-art square and layers muted Canvas artwork
 - Automatic requests are marked in `DownloadRequest.data` with `DownloadUtil.AUTO_DOWNLOAD_DATA_PREFIX`; display titles strip that marker before being saved to the song database.
 - `MusicService.enqueueAutomaticDownload` serializes new automatic requests and reserves IDs while the DownloadManager is catching up, preventing repeated playback events from exceeding the cap.
 
+## Bulk Downloads (metadata invariant)
+
+- **Never enqueue a bulk download without a DB row.** `YTPlayerUtils.playerResponseForPlayback()` returns `videoDetails = null`, so the download resolver cannot supply title/artist/duration. Every bulk download path (`YouTubePlaylistMenu`, `PlaylistMenu`, `AlbumMenu`, `YouTubeAlbumMenu`, `OnlinePlaylistScreen` header) must first save full metadata with `database.transaction { insert(song.toMediaMetadata()) }` (same as the single-song path in `YouTubeSongMenu`) and skip already-downloaded songs with `DownloadUtil.hasDownload()`. `YouTubePlaylistMenu` takes an optional `loadAllSongs` so the "···" menu downloads the whole playlist, not just the loaded page.
+- **Never write an "Unknown" row.** `DownloadUtil`'s resolving factory only upserts a song row when an existing row or real `videoDetails` exist; `markDownloadCompleted()` (used by both the `STATE_COMPLETED` listener and the `init` re-scan) only flips the downloaded flag when the row exists, and otherwise fetches metadata via `YouTube.queue()` / `playerResponseForMetadata()` before inserting the full row. If neither metadata source works, no bare row is created.
+- **Offline playback trusts cached bytes, not content length.** `MusicService.isFullyDownloaded` treats a DB-flagged download with non-empty cached spans as downloaded even when the recorded `contentLength` is 0 (InnerTubeX often reports none); the flag alone is never trusted without spans.
+
+## Custom App Icon & Name
+
+- **Hard Android limit:** a gallery photo can never become the real launcher icon and a free-typed name can never become the real launcher label — both are build-time resources. The app therefore offers two separate things in `AppIconSettingsScreen.kt` (route `settings/appearance/app_icon`):
+  - **Preset launcher names** — `AppIconType.NAME_ECHO` (20) / `NAME_MUSIC` (21) with the standard icon, via `MainActivityNameEcho` / `MainActivityNameMusic` aliases in `AndroidManifest.xml` (`@string/app_name_echo` = "Echo", `@string/app_name_music` = "موسيقى"). Same single-alias model as icons: `IconUtils.setIcon()` enables exactly one alias. Picking a preset name uses the standard icon.
+  - **Custom photo shortcut** — `utils/CustomLauncherShortcut.kt`: `PickVisualMedia(ImageOnly)` → UCrop 1:1 → decode/centre-crop/scale to 432x432 PNG saved to `filesDir/custom_icon.png` (never keep the gallery Uri) → `ShortcutManager.requestPinShortcut` with `Icon.createWithAdaptiveBitmap` and a free short label (warn over 10 chars, truncate at 25). Check `isRequestPinShortcutSupported()` first. Keys: `CustomAppIconPathKey`, `CustomAppNameKey`, `CustomShortcutIdKey`. This is a second home-screen icon only; the real launcher icon stays in the app drawer.
+
 ## Spotify Authentication Architecture
 
 Spotify authentication is adapted from Vivi Music (`com.music.spotify`):

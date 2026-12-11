@@ -20,6 +20,9 @@ val SpotifyAccessTokenExpiresAtKey = longPreferencesKey("spotify_access_token_ex
 val EnableDynamicIconKey = booleanPreferencesKey("enableDynamicIcon")
 val EnableLegacyIconKey = booleanPreferencesKey("enableLegacyIcon")
 val AppIconTypeKey = stringPreferencesKey("app_icon_type")
+val CustomAppIconPathKey = stringPreferencesKey("custom_app_icon_path")
+val CustomAppNameKey = stringPreferencesKey("custom_app_name")
+val CustomShortcutIdKey = stringPreferencesKey("custom_shortcut_id")
 
 val EnableHighRefreshRateKey = booleanPreferencesKey("enableHighRefreshRate")
 val EnableHapticsKey = booleanPreferencesKey("enableHaptics")

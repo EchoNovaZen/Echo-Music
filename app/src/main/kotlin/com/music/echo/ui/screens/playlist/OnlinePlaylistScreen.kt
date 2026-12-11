@@ -984,6 +984,13 @@ private fun OnlinePlaylistHeader(
                 !DownloadUtil.hasDownload(song.id, downloads)
               }
               if (missingSongs.isNotEmpty()) {
+                // Save full metadata before enqueueing: the download
+                // resolver returns no video details, so a song with no DB
+                // row would otherwise be stored as "Unknown" with 0:00
+                // and would not play offline.
+                database.transaction {
+                  missingSongs.forEach { insert(it.toMediaMetadata()) }
+                }
                 missingSongs.forEach { song ->
                   val downloadRequest =
                     DownloadRequest.Builder(song.id, song.id.toUri())
@@ -1087,6 +1094,7 @@ private fun OnlinePlaylistHeader(
                 songs = songs,
                 coroutineScope = coroutineScope,
                 onDismiss = menuState::dismiss,
+                loadAllSongs = loadAllSongs,
               )
             }
           },

@@ -75,6 +75,8 @@ import echo.music.iad1tya.db.entities.Song
 import echo.music.iad1tya.db.entities.SpeedDialItem
 import echo.music.iad1tya.extensions.toMediaItem
 import echo.music.iad1tya.generate.trackKeyOf
+import echo.music.iad1tya.models.toMediaMetadata
+import echo.music.iad1tya.playback.DownloadUtil
 import echo.music.iad1tya.playback.ExoDownloadService
 import echo.music.iad1tya.playback.queues.ListQueue
 import echo.music.iad1tya.ui.component.AlbumListItem
@@ -495,18 +497,32 @@ fun AlbumMenu(
                     Icon(painter = painterResource(R.drawable.download), contentDescription = null)
                   },
                   onClick = {
-                    songs.forEach { song ->
-                      val downloadRequest =
-                        DownloadRequest.Builder(song.id, song.id.toUri())
-                          .setCustomCacheKey(song.id)
-                          .setData(song.song.title.toByteArray())
-                          .build()
-                      DownloadService.sendAddDownload(
-                        context,
-                        ExoDownloadService::class.java,
-                        downloadRequest,
-                        false,
-                      )
+                    val downloads = downloadUtil.downloads.value
+                    val missingSongs = songs.filter { song ->
+                      !DownloadUtil.hasDownload(song.id, downloads)
+                    }
+                    if (missingSongs.isNotEmpty()) {
+                      // Save full metadata before enqueueing: the download
+                      // resolver returns no video details, so a song with
+                      // no DB row would otherwise be stored as "Unknown"
+                      // with 0:00 and would not play offline.
+                      // Already-downloaded songs are skipped.
+                      database.transaction {
+                        missingSongs.forEach { insert(it.toMediaMetadata()) }
+                      }
+                      missingSongs.forEach { song ->
+                        val downloadRequest =
+                          DownloadRequest.Builder(song.id, song.id.toUri())
+                            .setCustomCacheKey(song.id)
+                            .setData(song.song.title.toByteArray())
+                            .build()
+                        DownloadService.sendAddDownload(
+                          context,
+                          ExoDownloadService::class.java,
+                          downloadRequest,
+                          false,
+                        )
+                      }
                     }
                   },
                 )

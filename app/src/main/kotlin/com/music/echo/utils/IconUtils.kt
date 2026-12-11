@@ -20,6 +20,10 @@ enum class AppIconType(val value: Int) {
   SADIE(17),
   NEON_GLASS(18),
   MILLIE_BOBBY_BROWN(19),
+  // Preset launcher names (standard icon, different label). A free-typed name
+  // cannot be a launcher label on Android; see CustomLauncherShortcut.kt.
+  NAME_ECHO(20),
+  NAME_MUSIC(21),
 }
 
 object IconUtils {
@@ -41,6 +45,8 @@ object IconUtils {
     val sadie = ComponentName(context, "echo.music.iad1tya.MainActivitySadie")
     val neonGlass = ComponentName(context, "echo.music.iad1tya.MainActivityNeonGlass")
     val millie = ComponentName(context, "echo.music.iad1tya.MainActivityMillie")
+    val nameEcho = ComponentName(context, "echo.music.iad1tya.MainActivityNameEcho")
+    val nameMusic = ComponentName(context, "echo.music.iad1tya.MainActivityNameMusic")
 
     pm.setComponentEnabledSetting(
       dynamic,
@@ -130,6 +136,20 @@ object IconUtils {
     pm.setComponentEnabledSetting(
       millie,
       if (iconType == AppIconType.MILLIE_BOBBY_BROWN) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+      else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+      PackageManager.DONT_KILL_APP,
+    )
+    // Exactly one alias stays enabled: the name aliases are part of the same
+    // single-alias set, so picking a preset name uses the standard icon.
+    pm.setComponentEnabledSetting(
+      nameEcho,
+      if (iconType == AppIconType.NAME_ECHO) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+      else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+      PackageManager.DONT_KILL_APP,
+    )
+    pm.setComponentEnabledSetting(
+      nameMusic,
+      if (iconType == AppIconType.NAME_MUSIC) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
       else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
       PackageManager.DONT_KILL_APP,
     )

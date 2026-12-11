@@ -1599,6 +1599,18 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
               .getOrNull()
           } else null
 
+        // Offline startup: if there is no network and the song that would play first is not on
+        // the device, preparing the queue would fail resolving its stream URL and surface a
+        // player error. Hold the restore back instead; the network-return path retries it.
+        val deferRestoreOffline =
+          !isNetworkConnected.value &&
+            persistQueue != null &&
+            runCatching {
+                val firstSongId = persistQueue.items.getOrNull(persistQueue.mediaItemIndex)?.id
+                firstSongId != null && !isSongAvailableOffline(firstSongId)
+              }
+              .getOrDefault(false)
+
         withContext(Dispatchers.Main) {
           if (!isActive) return@withContext
 
@@ -1611,32 +1623,19 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           }
 
           if (persistQueue != null && !queueTakenOver) {
-            runCatching {
-              val restoredQueue = persistQueue.toQueue()
-              this@MusicService.restoredQueue = restoredQueue
-              val playJob =
-                playQueue(
-                  queue = restoredQueue,
-                  playWhenReady = false,
-                  restoredShuffledIndices = persistQueue.shuffledIndices,
-                )
-              playJob.join()
-
-              if (
-                !queueTakenOver &&
-                  persistPlayerState != null &&
-                  persistPlayerState.currentMediaItemIndex < player.mediaItemCount
-              ) {
-                player.seekTo(
-                  persistPlayerState.currentMediaItemIndex,
-                  persistPlayerState.currentPosition,
-                )
-              }
-              currentMediaMetadata.value = player.currentMetadata
+            if (deferRestoreOffline) {
+              // No network and the first song is not on the device: preparing it would fail
+              // resolving the stream URL and surface a player error. Keep the queue and wait
+              // for the network instead; the connectivity observer restores it when the
+              // network returns.
+              Timber.tag(TAG)
+                .d("Deferring queue restore until network returns (offline startup)")
+              this@MusicService.restoredQueue = persistQueue.toQueue()
+              deferredQueueRestore = persistQueue to persistPlayerState
+              waitingForNetworkConnection.value = true
+            } else {
+              restorePersistedQueue(persistQueue, persistPlayerState)
             }
-              .onFailure { error ->
-                Timber.tag(TAG).w(error, "Failed to restore persisted queue into player")
-              }
           }
 
           queueRestored = true
@@ -1677,6 +1676,42 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     scope.launch { PodcastProgress.speed.collect { applyEpisodeSpeed() } }
   }
 
+  /**
+   * Puts a persisted queue back into the player, as it was at startup. Shared by the startup
+   * restore and by the retry of a restore deferred for want of a network.
+   */
+  private suspend fun restorePersistedQueue(
+    persistQueue: PersistQueue,
+    persistPlayerState: PersistPlayerState?,
+  ) {
+    runCatching {
+        val restoredQueue = persistQueue.toQueue()
+        this@MusicService.restoredQueue = restoredQueue
+        val playJob =
+          playQueue(
+            queue = restoredQueue,
+            playWhenReady = false,
+            restoredShuffledIndices = persistQueue.shuffledIndices,
+          )
+        playJob.join()
+
+        if (
+          !queueTakenOver &&
+            persistPlayerState != null &&
+            persistPlayerState.currentMediaItemIndex < player.mediaItemCount
+        ) {
+          player.seekTo(
+            persistPlayerState.currentMediaItemIndex,
+            persistPlayerState.currentPosition,
+          )
+        }
+        currentMediaMetadata.value = player.currentMetadata
+      }
+      .onFailure { error ->
+        Timber.tag(TAG).w(error, "Failed to restore persisted queue into player")
+      }
+  }
+
   /** Waits for the saved queue to be back in the player, within a bound. */
   internal suspend fun awaitQueueRestored() {
     withTimeoutOrNull(QUEUE_RESTORE_WAIT_MS) { while (!queueRestored) delay(100) }
@@ -1708,6 +1743,13 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
 
   /** The queue restored at startup, which may still hold songs after an episode. */
   private var restoredQueue: Queue? = null
+
+  /**
+   * A queue restore held back at startup because there was no network and the song that would
+   * play first was not on the device. Restored by [triggerRetry] when the network returns,
+   * instead of preparing a stream URL offline and surfacing a player error.
+   */
+  private var deferredQueueRestore: Pair<PersistQueue, PersistPlayerState?>? = null
 
   internal val isCurrentEpisode: Boolean
     get() {
@@ -2212,6 +2254,28 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
     return hasAudioFocus
   }
 
+  /**
+   * Whether [mediaId] can play with no network: its bytes are in the download cache. Mirrors the
+   * check in the resolving data source, so a song the player would treat as downloaded is treated
+   * the same here.
+   */
+  private fun isSongAvailableOffline(mediaId: String): Boolean {
+    if (mediaId.isLocalMediaId()) return true
+    val dbSong = runBlocking(Dispatchers.IO) { database.song(mediaId).firstOrNull() }
+    val dbFormat = runBlocking(Dispatchers.IO) { database.format(mediaId).firstOrNull() }
+    val cachedLength =
+      androidx.media3.datasource.cache.ContentMetadata.getContentLength(
+          downloadCache.getContentMetadata(mediaId),
+        )
+        .takeIf { it != androidx.media3.common.C.LENGTH_UNSET.toLong() }
+        ?: dbFormat?.contentLength
+        ?: -1L
+    val hasCachedSpans = downloadCache.getCachedSpans(mediaId).isNotEmpty()
+    return (cachedLength > 0 && downloadCache.isCached(mediaId, 0, cachedLength)) ||
+      (dbSong?.song?.isDownloaded == true && hasCachedSpans) ||
+      (hasCachedSpans && (!isNetworkConnected.value || cachedLength <= 0))
+  }
+
   private fun waitOnNetworkError() {
     if (waitingForNetworkConnection.value) return
 
@@ -2243,6 +2307,17 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
   private fun triggerRetry() {
     waitingForNetworkConnection.value = false
     retryJob?.cancel()
+
+    // A queue restore held back at startup for want of a network: the network is back, so
+    // restore it now instead of preparing an empty player. If a controller has taken over the
+    // queue meanwhile, or the user has started something else, drop it.
+    deferredQueueRestore?.let { (persistQueue, persistPlayerState) ->
+      deferredQueueRestore = null
+      if (!queueTakenOver && player.mediaItemCount == 0) {
+        scope.launch { restorePersistedQueue(persistQueue, persistPlayerState) }
+      }
+      return
+    }
 
     if (player.currentMediaItem != null) {
 
@@ -4902,12 +4977,17 @@ class MusicService : MediaLibraryService(), Player.Listener, PlaybackStatsListen
           .takeIf { it != androidx.media3.common.C.LENGTH_UNSET.toLong() }
           ?: dbFormat?.contentLength
           ?: -1L
+      val hasCachedSpans = downloadCache.getCachedSpans(mediaId).isNotEmpty()
+      // A song the DB flags as downloaded counts as downloaded when its
+      // bytes are actually in the download cache, even when the recorded
+      // content length is 0/missing (InnerTubeX often reports no content
+      // length), so offline playback must not fail on contentLength == 0
+      // alone. The cached-spans check is what proves the bytes are there;
+      // the flag alone is never trusted without them.
       val isFullyDownloaded =
         (cachedLength > 0 && downloadCache.isCached(mediaId, 0, cachedLength)) ||
-          (dbSong?.song?.isDownloaded == true &&
-            downloadCache.getCachedSpans(mediaId).isNotEmpty()) ||
-          (downloadCache.getCachedSpans(mediaId).isNotEmpty() &&
-            (!isNetworkConnected.value || cachedLength <= 0))
+          (dbSong?.song?.isDownloaded == true && hasCachedSpans) ||
+          (hasCachedSpans && (!isNetworkConnected.value || cachedLength <= 0))
 
       val activeQualityInCache =
         songUrlCache.keys

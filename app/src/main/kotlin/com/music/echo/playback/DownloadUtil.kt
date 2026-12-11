@@ -32,6 +32,8 @@ import echo.music.iad1tya.di.DownloadCache
 import echo.music.iad1tya.di.PlayerCache
 import echo.music.iad1tya.lyrics.LyricsProviderRegistry
 import echo.music.iad1tya.lyrics.LyricsUtils
+import echo.music.iad1tya.models.MediaMetadata
+import echo.music.iad1tya.models.toMediaMetadata
 import echo.music.iad1tya.ui.utils.resize
 import echo.music.iad1tya.utils.YTPlayerUtils
 import echo.music.iad1tya.utils.dataStore
@@ -224,6 +226,12 @@ constructor(
           }
         }
 
+        // Never invent a song row here: playerResponseForPlayback()
+        // returns videoDetails = null, so creating a row from it produced
+        // "Unknown" / 0:00 entries for bulk downloads whose metadata had
+        // not been saved yet. If there is no existing row and no video
+        // details, leave the DB alone; the download-completion handler
+        // fetches the metadata instead (see markDownloadCompleted).
         val updatedSong =
           if (existing != null) {
             existing.copy(
@@ -237,25 +245,28 @@ constructor(
                     ?.resize(1200, 1200),
             )
           } else {
-            SongEntity(
-              id = mediaId,
-              title = playbackData.videoDetails?.title ?: "Unknown",
-              duration = playbackData.videoDetails?.lengthSeconds?.toIntOrNull() ?: 0,
-              thumbnailUrl =
-                playbackData.videoDetails
-                  ?.thumbnail
-                  ?.thumbnails
-                  ?.lastOrNull()
-                  ?.url
-                  ?.resize(1200, 1200),
-              dateDownload = null,
-              isDownloaded = false,
-            )
+            playbackData.videoDetails?.let { details ->
+              details.title?.let { title ->
+                SongEntity(
+                  id = mediaId,
+                  title = title,
+                  duration = details.lengthSeconds.toIntOrNull() ?: -1,
+                  thumbnailUrl =
+                    details.thumbnail
+                      .thumbnails
+                      .lastOrNull()
+                      ?.url
+                      ?.resize(1200, 1200),
+                  dateDownload = null,
+                  isDownloaded = false,
+                )
+              }
+            }
           }
 
-        upsert(updatedSong)
+        updatedSong?.let(::upsert)
 
-        updatedSong.thumbnailUrl?.let { url ->
+        updatedSong?.thumbnailUrl?.let { url ->
           val request =
             ImageRequest.Builder(context)
               .data(url)
@@ -359,20 +370,7 @@ constructor(
                     val timestamp = if (download.updateTimeMs > 0) download.updateTimeMs else System.currentTimeMillis()
                     val downloadDate = LocalDateTime.ofInstant(Instant.ofEpochMilli(timestamp), ZoneOffset.UTC)
                     val title = decodeDownloadTitle(download.request.data)
-                    database.withTransaction {
-                      val rowId =
-                        insert(
-                          SongEntity(
-                            id = download.request.id,
-                            title = title,
-                            dateDownload = downloadDate,
-                            isDownloaded = true,
-                          ),
-                        )
-                      if (rowId == -1L) {
-                        updateDownloadedInfo(download.request.id, true, downloadDate)
-                      }
-                    }
+                    markDownloadCompleted(download.request.id, downloadDate, title)
                   }
                   Download.STATE_FAILED,
                   Download.STATE_REMOVING -> {
@@ -413,20 +411,7 @@ constructor(
           val timestamp = if (download.updateTimeMs > 0) download.updateTimeMs else System.currentTimeMillis()
           val downloadDate = LocalDateTime.ofInstant(Instant.ofEpochMilli(timestamp), ZoneOffset.UTC)
           val title = decodeDownloadTitle(download.request.data)
-          database.withTransaction {
-            val rowId =
-              insert(
-                SongEntity(
-                  id = download.request.id,
-                  title = title,
-                  dateDownload = downloadDate,
-                  isDownloaded = true,
-                ),
-              )
-            if (rowId == -1L) {
-              updateDownloadedInfo(download.request.id, true, downloadDate)
-            }
-          }
+          markDownloadCompleted(download.request.id, downloadDate, title)
         }
       }
     }
@@ -443,6 +428,78 @@ constructor(
             Requirements(if (wifiOnly) Requirements.NETWORK_UNMETERED else Requirements.NETWORK)
         }
     }
+  }
+
+  /**
+   * Marks a finished download in the DB without ever writing a bare row.
+   * Bulk downloads save full metadata before enqueueing, so the row usually
+   * already exists and only the downloaded flag/date need flipping. If the
+   * row is missing (the save raced ahead, or an older download), the full
+   * metadata is fetched first and the complete row is inserted — never a
+   * title-only "Unknown" / 0:00 entry that cannot play offline.
+   */
+  private suspend fun markDownloadCompleted(
+    songId: String,
+    downloadDate: LocalDateTime,
+    fallbackTitle: String,
+  ) {
+    val existing = runCatching { database.song(songId).first() }.getOrNull()
+    if (existing != null) {
+      database.withTransaction { updateDownloadedInfo(songId, true, downloadDate) }
+      return
+    }
+    val metadata = fetchDownloadMetadata(songId)
+    database.withTransaction {
+      if (metadata != null) {
+        insert(metadata)
+        updateDownloadedInfo(songId, true, downloadDate)
+      } else if (fallbackTitle.isNotBlank() && fallbackTitle != "Unknown") {
+        // Last resort: keep the song visible in Downloads under its real
+        // request title instead of inventing an "Unknown" entry.
+        insert(
+          SongEntity(
+            id = songId,
+            title = fallbackTitle,
+            dateDownload = downloadDate,
+            isDownloaded = true,
+          ),
+        )
+      }
+      // No metadata and no usable title: do not create a bare row. The
+      // audio bytes are in the download cache, and the row is created with
+      // full metadata the next time the song is played or re-downloaded.
+    }
+  }
+
+  /** Fetches full metadata for a downloaded song id, or null if unavailable. */
+  private suspend fun fetchDownloadMetadata(songId: String): MediaMetadata? {
+    runCatching { YouTube.queue(listOf(songId)).getOrNull()?.firstOrNull()?.toMediaMetadata() }
+      .getOrNull()
+      ?.let { return it }
+    return runCatching {
+        YTPlayerUtils.playerResponseForMetadata(songId, null)
+          .getOrNull()
+          ?.videoDetails
+          ?.let { details ->
+            details.title?.let { title ->
+              MediaMetadata(
+                id = songId,
+                title = title,
+                artists =
+                  details.author?.let { listOf(MediaMetadata.Artist(id = null, name = it)) }
+                    .orEmpty(),
+                duration = details.lengthSeconds.toIntOrNull() ?: -1,
+                thumbnailUrl =
+                  details.thumbnail
+                    .thumbnails
+                    .lastOrNull()
+                    ?.url
+                    ?.resize(1200, 1200),
+              )
+            }
+          }
+      }
+      .getOrNull()
   }
 
   fun getDownload(songId: String): Flow<Download?> = downloads.map { it[songId] }

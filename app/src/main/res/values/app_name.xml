@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Echo Music</string>
+    <!-- Preset launcher names: only names built into the APK can be a launcher label. -->
+    <string name="app_name_echo">Echo</string>
+    <string name="app_name_music">موسيقى</string>
 </resources>

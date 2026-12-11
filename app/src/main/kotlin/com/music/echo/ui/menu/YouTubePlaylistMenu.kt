@@ -73,6 +73,7 @@ import echo.music.iad1tya.extensions.toMediaItem
 import echo.music.iad1tya.models.MediaMetadata
 import echo.music.iad1tya.models.toMediaMetadata
 import echo.music.iad1tya.playback.AudioExportService
+import echo.music.iad1tya.playback.DownloadUtil
 import echo.music.iad1tya.playback.ExoDownloadService
 import echo.music.iad1tya.playback.queues.YouTubeQueue
 import echo.music.iad1tya.ui.component.DefaultDialog
@@ -101,6 +102,8 @@ fun YouTubePlaylistMenu(
   onDismiss: () -> Unit,
   selectAction: () -> Unit = {},
   canSelect: Boolean = false,
+  /** Loads the whole playlist when the menu is opened from a screen that pages it. */
+  loadAllSongs: (suspend () -> List<SongItem>)? = null,
 ) {
   val context = LocalContext.current
   val database = LocalDatabase.current
@@ -597,18 +600,36 @@ fun YouTubePlaylistMenu(
                         )
                       },
                       onClick = {
-                        songs.forEach { song ->
-                          val downloadRequest =
-                            DownloadRequest.Builder(song.id, song.id.toUri())
-                              .setCustomCacheKey(song.id)
-                              .setData(song.title.toByteArray())
-                              .build()
-                          DownloadService.sendAddDownload(
-                            context,
-                            ExoDownloadService::class.java,
-                            downloadRequest,
-                            false,
-                          )
+                        coroutineScope.launch {
+                          // Download the whole playlist, not just the pages
+                          // loaded so far, and save every song's metadata
+                          // before enqueueing: the download resolver returns
+                          // no video details, so a song with no DB row would
+                          // otherwise be stored as "Unknown" with 0:00 and
+                          // would not play offline.
+                          val allSongs = loadAllSongs?.invoke() ?: songs
+                          val downloads = downloadUtil.downloads.value
+                          val missingSongs = allSongs.filter { song ->
+                            !DownloadUtil.hasDownload(song.id, downloads)
+                          }
+                          if (missingSongs.isNotEmpty()) {
+                            database.transaction {
+                              missingSongs.forEach { insert(it.toMediaMetadata()) }
+                            }
+                            missingSongs.forEach { song ->
+                              val downloadRequest =
+                                DownloadRequest.Builder(song.id, song.id.toUri())
+                                  .setCustomCacheKey(song.id)
+                                  .setData(song.title.toByteArray())
+                                  .build()
+                              DownloadService.sendAddDownload(
+                                context,
+                                ExoDownloadService::class.java,
+                                downloadRequest,
+                                false,
+                              )
+                            }
+                          }
                         }
                       },
                     )
