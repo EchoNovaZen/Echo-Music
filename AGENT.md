@@ -426,3 +426,4 @@ Full-screen story experience under `com.music.echo.ui.screens.wrapped` (`Wrapped
 - **Story Gestures & Polish:** Top progress segments, tap left/right, hold to pause, horizontal swipe, swipe down to close, dynamic `Palette` artwork tinting over `SlidePalettes`, audio preview playback with corner mute button, and `ANIMATOR_DURATION_SCALE == 0f` reduced-motion support.
 
 <!-- CI trigger: Actions enabled on fork 2026-12-11 -->
+<!-- CI trigger PR: 2026-12-11 -->
